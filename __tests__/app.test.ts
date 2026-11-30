@@ -349,3 +349,52 @@ test("hosted mode serves the page and proxies to the configured API with the sta
   expect(response.headers.get("Authorization")).toBeNull();
   expect(await response.text()).not.toContain("hosted-proxy-secret");
 });
+
+test("public hosted mode needs no login but still pins the host and origin", async () => {
+  const publicEnv = parseEnv({
+    NODE_ENV: "production",
+    STUDIO_MODE: "hosted",
+    STUDIO_ACCESS: "public",
+    STAFF_API_TOKEN: "hosted-proxy-secret",
+    API_BASE_URL: "https://api.example.test",
+    STUDIO_PUBLIC_HOST: "studio.example.test",
+  });
+  let captured: Request | undefined;
+  const handle = createManualTestUi({
+    env: publicEnv,
+    assets,
+    forward: async (request) => {
+      captured = request;
+      return Response.json({ status: true, data: [] });
+    },
+  });
+  expect((await handle(new Request("http://studio.example.test/"))).status).toBe(200);
+  const response = await handle(
+    new Request("http://studio.example.test/api/workflow-runs", {
+      headers: { Origin: "https://studio.example.test", "X-Manual-Test": "1" },
+    }),
+  );
+  expect(response.status).toBe(200);
+  expect(captured?.headers.get("Authorization")).toBe("Bearer hosted-proxy-secret");
+  expect(await response.text()).not.toContain("hosted-proxy-secret");
+  expect((await handle(new Request("http://foreign.invalid/"))).status).toBe(403);
+  const crossOrigin = new Request("http://studio.example.test/api/posters", {
+    method: "POST",
+    headers: { Origin: "https://foreign.invalid", "X-Manual-Test": "1" },
+  });
+  expect((await handle(crossOrigin)).status).toBe(403);
+  // Password access stays the default, and still needs a password.
+  expect(() => parseEnv({ ...publicEnvSource(), STUDIO_ACCESS: undefined })).toThrow(
+    "STUDIO_BASIC_AUTH_PASSWORD",
+  );
+});
+
+function publicEnvSource(): Record<string, string | undefined> {
+  return {
+    NODE_ENV: "production",
+    STUDIO_MODE: "hosted",
+    STAFF_API_TOKEN: "hosted-proxy-secret",
+    API_BASE_URL: "https://api.example.test",
+    STUDIO_PUBLIC_HOST: "studio.example.test",
+  };
+}

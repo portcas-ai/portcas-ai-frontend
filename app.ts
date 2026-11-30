@@ -10,6 +10,7 @@ type UiEnv = Pick<
   | "STUDIO_PUBLIC_HOST"
   | "STUDIO_BASIC_AUTH_USER"
   | "STUDIO_BASIC_AUTH_PASSWORD"
+  | "STUDIO_ACCESS"
   | "STAFF_API_TOKEN"
   | "STAFF_API_TOKENS"
   | "POSTER_MAX_BYTES"
@@ -65,14 +66,19 @@ function accessFor(env: UiEnv): { apiOrigin: URL; access: Access } {
   if (env.STUDIO_MODE === "hosted") {
     const { API_BASE_URL: api, STUDIO_PUBLIC_HOST: host, STUDIO_BASIC_AUTH_PASSWORD: password } =
       env;
-    if (!api || !host || !password) {
+    const isPublic = env.STUDIO_ACCESS === "public";
+    if (!api || !host || (!isPublic && !password)) {
       throw new Error("Hosted Studio requires API_BASE_URL, STUDIO_PUBLIC_HOST and a password");
     }
     const credentials = Buffer.from(`${env.STUDIO_BASIC_AUTH_USER}:${password}`).toString("base64");
     return {
       apiOrigin: new URL(api),
       // TLS ends at the hosting proxy, so the request URL is http while the browser's Origin is https.
-      access: { hosts: [host], origin: `https://${host}`, basicAuth: `Basic ${credentials}` },
+      access: {
+        hosts: [host],
+        origin: `https://${host}`,
+        basicAuth: isPublic ? null : `Basic ${credentials}`,
+      },
     };
   }
   if (env.NODE_ENV !== "development") {
@@ -85,7 +91,8 @@ function accessFor(env: UiEnv): { apiOrigin: URL; access: Access } {
 
 /**
  * Local mode: loopback-only development companion. Hosted mode: one public host, every request
- * behind Basic Auth. Either way the staff credential never enters browser assets or responses.
+ * behind Basic Auth unless STUDIO_ACCESS=public. Either way the staff credential never enters
+ * browser assets or responses.
  */
 export function createManualTestUi({ env, assets, forward = fetch }: Options) {
   const { apiOrigin, access } = accessFor(env);

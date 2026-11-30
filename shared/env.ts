@@ -67,6 +67,9 @@ export const envSchema = z
         .default("portcas"),
     ),
     STUDIO_BASIC_AUTH_PASSWORD: z.preprocess(blankAsUndefined, z.string().min(16).optional()),
+    // hosted only. password (default): Basic Auth on every request. public: no login at all, so
+    // anyone who can reach the host acts as the configured staff member. Use only for demos.
+    STUDIO_ACCESS: z.enum(["password", "public"]).default("password"),
   })
   .superRefine((env, ctx) => {
     if (env.STUDIO_MODE !== "hosted") return;
@@ -89,11 +92,11 @@ export const envSchema = z
         message: "required when hosted",
       });
     }
-    if (!env.STUDIO_BASIC_AUTH_PASSWORD) {
+    if (env.STUDIO_ACCESS === "password" && !env.STUDIO_BASIC_AUTH_PASSWORD) {
       ctx.addIssue({
         code: "custom",
         path: ["STUDIO_BASIC_AUTH_PASSWORD"],
-        message: "required when hosted (at least 16 characters)",
+        message: "required when hosted with STUDIO_ACCESS=password (at least 16 characters)",
       });
     }
   });
