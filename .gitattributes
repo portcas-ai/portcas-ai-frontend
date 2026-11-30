@@ -1,0 +1,8 @@
+# Normalize line endings to LF for every platform (Biome and shell scripts require LF).
+* text=auto eol=lf
+
+# Binary files
+*.pdf binary
+*.png binary
+*.jpg binary
+*.jpeg binary
