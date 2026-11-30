@@ -235,3 +235,117 @@ test("dashboard forwards pagination and review, and keeps search public", async 
     if (body) expect(await upstream?.json()).toEqual(review);
   }
 });
+
+const hostedEnv = parseEnv({
+  NODE_ENV: "production",
+  STUDIO_MODE: "hosted",
+  PORT: "10000",
+  STAFF_API_TOKEN: "hosted-proxy-secret",
+  API_BASE_URL: "https://api.example.test",
+  STUDIO_PUBLIC_HOST: "studio.example.test",
+  STUDIO_BASIC_AUTH_USER: "demo",
+  STUDIO_BASIC_AUTH_PASSWORD: "synthetic-password-0123",
+});
+const login = `Basic ${Buffer.from("demo:synthetic-password-0123").toString("base64")}`;
+
+test("hosted mode requires its API origin, public host and a long password", () => {
+  const base = { NODE_ENV: "production", STUDIO_MODE: "hosted", STAFF_API_TOKEN: "x" };
+  expect(() => parseEnv(base)).toThrow(/API_BASE_URL[\s\S]*STUDIO_PUBLIC_HOST[\s\S]*PASSWORD/);
+  for (const API_BASE_URL of ["http://api.example.test", "https://api.example.test/v1"])
+    expect(() =>
+      parseEnv({
+        ...base,
+        API_BASE_URL,
+        STUDIO_PUBLIC_HOST: "studio.example.test",
+        STUDIO_BASIC_AUTH_PASSWORD: "synthetic-password-0123",
+      }),
+    ).toThrow("API_BASE_URL");
+  expect(() =>
+    parseEnv({
+      ...base,
+      API_BASE_URL: "https://api.example.test",
+      STUDIO_PUBLIC_HOST: "studio.example.test",
+      STUDIO_BASIC_AUTH_PASSWORD: "too-short",
+    }),
+  ).toThrow("STUDIO_BASIC_AUTH_PASSWORD");
+  // Local mode keeps refusing production, as before.
+  expect(() =>
+    createManualTestUi({ env: { ...hostedEnv, STUDIO_MODE: "local" }, assets }),
+  ).toThrow("NODE_ENV=development");
+});
+
+test("hosted mode asks for a login on every request, including the page itself", async () => {
+  let forwarded = 0;
+  const handle = createManualTestUi({
+    env: hostedEnv,
+    assets,
+    forward: async () => {
+      forwarded++;
+      return Response.json({ status: true });
+    },
+  });
+  for (const authorization of [
+    undefined,
+    "Basic " + Buffer.from("demo:wrong-password-000000").toString("base64"),
+    "Bearer hosted-proxy-secret",
+  ]) {
+    for (const path of ["/", "/api/health"]) {
+      const headers = new Headers({ "X-Manual-Test": "1" });
+      if (authorization) headers.set("Authorization", authorization);
+      const response = await handle(new Request(`http://studio.example.test${path}`, { headers }));
+      expect(response.status).toBe(401);
+      expect(response.headers.get("WWW-Authenticate")).toContain("Basic");
+      expect(await response.text()).not.toContain("hosted-proxy-secret");
+    }
+  }
+  expect(forwarded).toBe(0);
+});
+
+test("hosted mode rejects other hosts and origins even with a valid login", async () => {
+  const handle = createManualTestUi({
+    env: hostedEnv,
+    assets,
+    forward: async () => Response.json({ status: true }),
+  });
+  const headers = { Authorization: login, "X-Manual-Test": "1" };
+  expect((await handle(new Request("http://127.0.0.1:10000/", { headers }))).status).toBe(403);
+  expect((await handle(new Request("http://foreign.invalid/", { headers }))).status).toBe(403);
+  const crossOrigin = new Request("http://studio.example.test/api/posters", {
+    method: "POST",
+    headers: { ...headers, Origin: "https://foreign.invalid" },
+  });
+  expect((await handle(crossOrigin)).status).toBe(403);
+});
+
+test("hosted mode serves the page and proxies to the configured API with the staff token", async () => {
+  let captured: Request | undefined;
+  const handle = createManualTestUi({
+    env: hostedEnv,
+    assets,
+    forward: async (request) => {
+      captured = request;
+      return Response.json({ status: true, data: [] });
+    },
+  });
+  const page = await handle(
+    new Request("http://studio.example.test/", { headers: { Authorization: login } }),
+  );
+  expect(page.status).toBe(200);
+  expect(await page.text()).toBe("<html>local UI</html>");
+
+  // The browser sends an https Origin; TLS ends at the platform proxy, so the request URL is http.
+  const response = await handle(
+    new Request("http://studio.example.test/api/workflow-runs?status=FAILED", {
+      headers: {
+        Authorization: login,
+        Origin: "https://studio.example.test",
+        "X-Manual-Test": "1",
+      },
+    }),
+  );
+  expect(response.status).toBe(200);
+  expect(captured?.url).toBe("https://api.example.test/v1/workflow-runs?status=FAILED");
+  expect(captured?.headers.get("Authorization")).toBe("Bearer hosted-proxy-secret");
+  expect(response.headers.get("Authorization")).toBeNull();
+  expect(await response.text()).not.toContain("hosted-proxy-secret");
+});

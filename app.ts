@@ -1,9 +1,15 @@
+import { createHash, timingSafeEqual } from "node:crypto";
 import type { Env } from "./shared/env.ts";
 
 type UiEnv = Pick<
   Env,
   | "NODE_ENV"
   | "PORT"
+  | "STUDIO_MODE"
+  | "API_BASE_URL"
+  | "STUDIO_PUBLIC_HOST"
+  | "STUDIO_BASIC_AUTH_USER"
+  | "STUDIO_BASIC_AUTH_PASSWORD"
   | "STAFF_API_TOKEN"
   | "STAFF_API_TOKENS"
   | "POSTER_MAX_BYTES"
@@ -45,23 +51,64 @@ function error(status: number, code: string, message: string) {
   );
 }
 
-/** Loopback-only development companion. Credentials never enter browser assets or responses. */
-export function createManualTestUi({ env, assets, forward = fetch }: Options) {
+const digest = (value: string) => createHash("sha256").update(value).digest();
+
+type Access = {
+  hosts: readonly string[];
+  /** null: same origin as the request URL (local). Hosted: the public https origin. */
+  origin: string | null;
+  /** Expected `Authorization` header for Basic Auth, or null when no login is required. */
+  basicAuth: string | null;
+};
+
+function accessFor(env: UiEnv): { apiOrigin: URL; access: Access } {
+  if (env.STUDIO_MODE === "hosted") {
+    const { API_BASE_URL: api, STUDIO_PUBLIC_HOST: host, STUDIO_BASIC_AUTH_PASSWORD: password } =
+      env;
+    if (!api || !host || !password) {
+      throw new Error("Hosted Studio requires API_BASE_URL, STUDIO_PUBLIC_HOST and a password");
+    }
+    const credentials = Buffer.from(`${env.STUDIO_BASIC_AUTH_USER}:${password}`).toString("base64");
+    return {
+      apiOrigin: new URL(api),
+      // TLS ends at the hosting proxy, so the request URL is http while the browser's Origin is https.
+      access: { hosts: [host], origin: `https://${host}`, basicAuth: `Basic ${credentials}` },
+    };
+  }
   if (env.NODE_ENV !== "development") {
     throw new Error("Manual test UI requires NODE_ENV=development");
   }
-  const token = Object.values(env.STAFF_API_TOKENS)[0] ?? env.STAFF_API_TOKEN;
   const apiOrigin = new URL("http://127.0.0.1");
   apiOrigin.port = String(env.PORT);
+  return { apiOrigin, access: { hosts: ["127.0.0.1", "localhost"], origin: null, basicAuth: null } };
+}
+
+/**
+ * Local mode: loopback-only development companion. Hosted mode: one public host, every request
+ * behind Basic Auth. Either way the staff credential never enters browser assets or responses.
+ */
+export function createManualTestUi({ env, assets, forward = fetch }: Options) {
+  const { apiOrigin, access } = accessFor(env);
+  const hosted = env.STUDIO_MODE === "hosted";
+  const token = Object.values(env.STAFF_API_TOKENS)[0] ?? env.STAFF_API_TOKEN;
+  const expectedAuth = access.basicAuth === null ? null : digest(access.basicAuth);
 
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
-    // Reject DNS rebinding and cross-origin calls to the privileged local proxy.
-    if (!["127.0.0.1", "localhost"].includes(url.hostname)) {
+    // Reject DNS rebinding and cross-origin calls to the privileged proxy.
+    if (!access.hosts.includes(url.hostname)) {
       return error(403, "LOCAL_ONLY", "เปิดหน้าทดสอบจากเครื่องนี้เท่านั้น");
     }
+    if (
+      expectedAuth !== null &&
+      !timingSafeEqual(digest(request.headers.get("Authorization") ?? ""), expectedAuth)
+    ) {
+      const response = error(401, "LOGIN_REQUIRED", "กรุณาเข้าสู่ระบบเพื่อใช้ PorTCAS Studio");
+      response.headers.set("WWW-Authenticate", 'Basic realm="PorTCAS Studio", charset="UTF-8"');
+      return response;
+    }
     const origin = request.headers.get("Origin");
-    if (origin !== null && origin !== url.origin) {
+    if (origin !== null && origin !== (access.origin ?? url.origin)) {
       return error(403, "ORIGIN_REJECTED", "คำขอไม่ได้มาจากหน้าทดสอบนี้");
     }
 
@@ -141,7 +188,9 @@ export function createManualTestUi({ env, assets, forward = fetch }: Options) {
         headers: responseHeaders,
       });
     } catch {
-      return error(502, "API_UNAVAILABLE", "เชื่อมต่อ API ไม่ได้ ตรวจว่าเปิด bun run dev แล้ว");
+      return hosted
+        ? error(502, "API_UNAVAILABLE", "เชื่อมต่อ API ไม่ได้ อาจกำลังเริ่มทำงาน ลองใหม่อีกครั้งในอีกสักครู่")
+        : error(502, "API_UNAVAILABLE", "เชื่อมต่อ API ไม่ได้ ตรวจว่าเปิด bun run dev แล้ว");
     }
   };
 }
