@@ -350,19 +350,40 @@ test("hosted mode serves the page and proxies to the configured API with the sta
   expect(await response.text()).not.toContain("hosted-proxy-secret");
 });
 
-test("public hosted mode needs no login but still pins the host and origin", async () => {
-  const publicEnv = parseEnv({
-    NODE_ENV: "production",
-    STUDIO_MODE: "hosted",
-    STUDIO_ACCESS: "public",
-    STAFF_API_TOKEN: "hosted-proxy-secret",
-    API_BASE_URL: "https://api.example.test",
-    STUDIO_PUBLIC_HOST: "studio.example.test",
-  });
+const publicBase = {
+  NODE_ENV: "production",
+  STUDIO_MODE: "hosted",
+  STUDIO_ACCESS: "public",
+  STAFF_API_TOKEN: "hosted-proxy-secret",
+  API_BASE_URL: "https://api.example.test",
+  STUDIO_PUBLIC_HOST: "studio.example.test",
+};
+const inDays = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString();
+
+test("public access must end, and at most 31 days ahead", () => {
+  expect(() => parseEnv(publicBase)).toThrow("STUDIO_PUBLIC_UNTIL");
+  expect(() => parseEnv({ ...publicBase, STUDIO_PUBLIC_UNTIL: inDays(40) })).toThrow(
+    "at most 31 days",
+  );
+  expect(() => parseEnv({ ...publicBase, STUDIO_PUBLIC_UNTIL: "next week" })).toThrow(
+    "STUDIO_PUBLIC_UNTIL",
+  );
+  expect(parseEnv({ ...publicBase, STUDIO_PUBLIC_UNTIL: "2026-12-15" }).STUDIO_PUBLIC_UNTIL).toEqual(
+    new Date("2026-12-15T00:00:00Z"),
+  );
+  // Password access stays the default, and still needs a password.
+  const { STUDIO_ACCESS: _access, ...passwordDefault } = publicBase;
+  expect(() => parseEnv(passwordDefault)).toThrow("STUDIO_BASIC_AUTH_PASSWORD");
+});
+
+test("public window: no login until STUDIO_PUBLIC_UNTIL, host and origin still pinned", async () => {
+  const until = Date.parse("2026-12-15T00:00:00Z");
+  let clock = until - 1;
   let captured: Request | undefined;
   const handle = createManualTestUi({
-    env: publicEnv,
+    env: { ...parseEnv({ ...publicBase, STUDIO_PUBLIC_UNTIL: inDays(1) }), STUDIO_PUBLIC_UNTIL: new Date(until) },
     assets,
+    now: () => clock,
     forward: async (request) => {
       captured = request;
       return Response.json({ status: true, data: [] });
@@ -383,18 +404,33 @@ test("public hosted mode needs no login but still pins the host and origin", asy
     headers: { Origin: "https://foreign.invalid", "X-Manual-Test": "1" },
   });
   expect((await handle(crossOrigin)).status).toBe(403);
-  // Password access stays the default, and still needs a password.
-  expect(() => parseEnv({ ...publicEnvSource(), STUDIO_ACCESS: undefined })).toThrow(
-    "STUDIO_BASIC_AUTH_PASSWORD",
-  );
+
+  // Window over and no password configured: everyone is refused, without a restart.
+  clock = until;
+  const locked = await handle(new Request("http://studio.example.test/"));
+  expect(locked.status).toBe(401);
+  expect(await locked.text()).not.toContain("local UI");
 });
 
-function publicEnvSource(): Record<string, string | undefined> {
-  return {
-    NODE_ENV: "production",
-    STUDIO_MODE: "hosted",
-    STAFF_API_TOKEN: "hosted-proxy-secret",
-    API_BASE_URL: "https://api.example.test",
-    STUDIO_PUBLIC_HOST: "studio.example.test",
-  };
-}
+test("after the public window the password applies again", async () => {
+  const until = Date.parse("2026-12-15T00:00:00Z");
+  const handle = createManualTestUi({
+    env: {
+      ...parseEnv({
+        ...publicBase,
+        STUDIO_PUBLIC_UNTIL: inDays(1),
+        STUDIO_BASIC_AUTH_USER: "demo",
+        STUDIO_BASIC_AUTH_PASSWORD: "synthetic-password-0123",
+      }),
+      STUDIO_PUBLIC_UNTIL: new Date(until),
+    },
+    assets,
+    now: () => until + 1,
+    forward: async () => Response.json({ status: true }),
+  });
+  expect((await handle(new Request("http://studio.example.test/"))).status).toBe(401);
+  const page = await handle(
+    new Request("http://studio.example.test/", { headers: { Authorization: login } }),
+  );
+  expect(page.status).toBe(200);
+});
