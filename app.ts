@@ -10,6 +10,8 @@ type UiEnv = Pick<
   | "STUDIO_PUBLIC_HOST"
   | "STUDIO_BASIC_AUTH_USER"
   | "STUDIO_BASIC_AUTH_PASSWORD"
+  | "STUDIO_ACCESS"
+  | "STUDIO_PUBLIC_UNTIL"
   | "STAFF_API_TOKEN"
   | "STAFF_API_TOKENS"
   | "POSTER_MAX_BYTES"
@@ -25,6 +27,8 @@ type Options = {
   env: UiEnv;
   assets: ReadonlyMap<string, Blob>;
   forward?: (request: Request) => Promise<Response>;
+  /** Current time in ms; injectable so tests can cross STUDIO_PUBLIC_UNTIL. */
+  now?: () => number;
 };
 
 const securityHeaders = {
@@ -57,22 +61,36 @@ type Access = {
   hosts: readonly string[];
   /** null: same origin as the request URL (local). Hosted: the public https origin. */
   origin: string | null;
-  /** Expected `Authorization` header for Basic Auth, or null when no login is required. */
+  /** false: local, no login. true: hosted, a login is needed outside the public window. */
+  loginRequired: boolean;
+  /** Expected `Authorization` header for Basic Auth; null when no password is configured. */
   basicAuth: string | null;
+  /** Hosted public access ends at this time (ms since epoch); null when there is none. */
+  publicUntil: number | null;
 };
 
 function accessFor(env: UiEnv): { apiOrigin: URL; access: Access } {
   if (env.STUDIO_MODE === "hosted") {
     const { API_BASE_URL: api, STUDIO_PUBLIC_HOST: host, STUDIO_BASIC_AUTH_PASSWORD: password } =
       env;
-    if (!api || !host || !password) {
+    const publicUntil =
+      env.STUDIO_ACCESS === "public" ? (env.STUDIO_PUBLIC_UNTIL?.getTime() ?? null) : null;
+    if (!api || !host || (publicUntil === null && !password)) {
       throw new Error("Hosted Studio requires API_BASE_URL, STUDIO_PUBLIC_HOST and a password");
     }
-    const credentials = Buffer.from(`${env.STUDIO_BASIC_AUTH_USER}:${password}`).toString("base64");
+    const credentials = password
+      ? Buffer.from(`${env.STUDIO_BASIC_AUTH_USER}:${password}`).toString("base64")
+      : null;
     return {
       apiOrigin: new URL(api),
       // TLS ends at the hosting proxy, so the request URL is http while the browser's Origin is https.
-      access: { hosts: [host], origin: `https://${host}`, basicAuth: `Basic ${credentials}` },
+      access: {
+        hosts: [host],
+        origin: `https://${host}`,
+        loginRequired: true,
+        basicAuth: credentials === null ? null : `Basic ${credentials}`,
+        publicUntil,
+      },
     };
   }
   if (env.NODE_ENV !== "development") {
@@ -80,14 +98,25 @@ function accessFor(env: UiEnv): { apiOrigin: URL; access: Access } {
   }
   const apiOrigin = new URL("http://127.0.0.1");
   apiOrigin.port = String(env.PORT);
-  return { apiOrigin, access: { hosts: ["127.0.0.1", "localhost"], origin: null, basicAuth: null } };
+  return {
+    apiOrigin,
+    access: {
+      hosts: ["127.0.0.1", "localhost"],
+      origin: null,
+      loginRequired: false,
+      basicAuth: null,
+      publicUntil: null,
+    },
+  };
 }
 
 /**
  * Local mode: loopback-only development companion. Hosted mode: one public host, every request
- * behind Basic Auth. Either way the staff credential never enters browser assets or responses.
+ * behind Basic Auth, except before STUDIO_PUBLIC_UNTIL with STUDIO_ACCESS=public. After that
+ * time it asks for the password again, or refuses everyone when none is set. Either way the
+ * staff credential never enters browser assets or responses.
  */
-export function createManualTestUi({ env, assets, forward = fetch }: Options) {
+export function createManualTestUi({ env, assets, forward = fetch, now = Date.now }: Options) {
   const { apiOrigin, access } = accessFor(env);
   const hosted = env.STUDIO_MODE === "hosted";
   const token = Object.values(env.STAFF_API_TOKENS)[0] ?? env.STAFF_API_TOKEN;
@@ -99,9 +128,13 @@ export function createManualTestUi({ env, assets, forward = fetch }: Options) {
     if (!access.hosts.includes(url.hostname)) {
       return error(403, "LOCAL_ONLY", "เปิดหน้าทดสอบจากเครื่องนี้เท่านั้น");
     }
+    // Checked per request, so a long-running server still re-locks when the demo window ends.
+    const openToPublic = access.publicUntil !== null && now() < access.publicUntil;
     if (
-      expectedAuth !== null &&
-      !timingSafeEqual(digest(request.headers.get("Authorization") ?? ""), expectedAuth)
+      access.loginRequired &&
+      !openToPublic &&
+      (expectedAuth === null ||
+        !timingSafeEqual(digest(request.headers.get("Authorization") ?? ""), expectedAuth))
     ) {
       const response = error(401, "LOGIN_REQUIRED", "กรุณาเข้าสู่ระบบเพื่อใช้ PorTCAS Studio");
       response.headers.set("WWW-Authenticate", 'Basic realm="PorTCAS Studio", charset="UTF-8"');

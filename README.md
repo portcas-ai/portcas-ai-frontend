@@ -29,8 +29,10 @@ HTTP Basic Auth and answers only on one public host.
 | `PORT` | The Studio's listen port (Render sets it) |
 | `API_BASE_URL` | The backend's public https origin, e.g. `https://portcas-api.onrender.com` |
 | `STUDIO_PUBLIC_HOST` | The Studio's own hostname, e.g. `portcas-studio.onrender.com` |
+| `STUDIO_ACCESS` | `password` (default): Basic Auth on every request. `public`: no login until `STUDIO_PUBLIC_UNTIL`; anyone who can reach the host acts as the staff member, so use it only for a demo |
+| `STUDIO_PUBLIC_UNTIL` | Required with `public`, at most 31 days ahead. ISO date (`2026-12-15` = 00:00 UTC) or date-time with offset (`2026-12-15T00:00:00+07:00`). Afterwards the Studio asks for the password again, or refuses everyone if none is set; no restart needed |
 | `STUDIO_BASIC_AUTH_USER` | Login name (default `portcas`) |
-| `STUDIO_BASIC_AUTH_PASSWORD` | Random, at least 16 characters; share it only with presenters |
+| `STUDIO_BASIC_AUTH_PASSWORD` | Random, at least 16 characters; share it only with presenters. Optional with `public`, where it becomes the login after the demo window |
 | `STAFF_API_TOKEN` | A staff token registered in the backend database |
 | `PIPELINE_WORKER_ENABLED`, `POSTER_MAX_BYTES`, `SUPPLEMENTARY_*` | Same values as the backend |
 

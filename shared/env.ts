@@ -3,6 +3,8 @@ import { z } from "zod";
 // Only what the Studio server itself reads. The backend owns its own, much larger schema. Keep
 // POSTER_MAX_BYTES and SUPPLEMENTARY_* equal to the backend's values so the form limits agree.
 const blankAsUndefined = (value: unknown) => (value === "" ? undefined : value);
+/** Longest public window STUDIO_PUBLIC_UNTIL may open, counted from server start. */
+export const MAX_PUBLIC_DAYS = 31;
 const staffTokens = z.preprocess(
   (value) => {
     if (value === undefined || value === "") return {};
@@ -67,6 +69,18 @@ export const envSchema = z
         .default("portcas"),
     ),
     STUDIO_BASIC_AUTH_PASSWORD: z.preprocess(blankAsUndefined, z.string().min(16).optional()),
+    // hosted only. password (default): Basic Auth on every request. public: no login until
+    // STUDIO_PUBLIC_UNTIL, so anyone who can reach the host acts as the configured staff member.
+    // Meant for a demo: afterwards the Studio asks for the password again (or locks if none is set).
+    STUDIO_ACCESS: z.enum(["password", "public"]).default("password"),
+    // When public access ends: an ISO date (00:00 UTC that day) or date-time with offset.
+    STUDIO_PUBLIC_UNTIL: z.preprocess(
+      blankAsUndefined,
+      z
+        .union([z.iso.date(), z.iso.datetime({ offset: true })])
+        .transform((value) => new Date(value))
+        .optional(),
+    ),
   })
   .superRefine((env, ctx) => {
     if (env.STUDIO_MODE !== "hosted") return;
@@ -89,11 +103,26 @@ export const envSchema = z
         message: "required when hosted",
       });
     }
-    if (!env.STUDIO_BASIC_AUTH_PASSWORD) {
+    if (env.STUDIO_ACCESS === "public") {
+      if (!env.STUDIO_PUBLIC_UNTIL) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["STUDIO_PUBLIC_UNTIL"],
+          message: "required with STUDIO_ACCESS=public, so public access always ends",
+        });
+      } else if (env.STUDIO_PUBLIC_UNTIL.getTime() > Date.now() + MAX_PUBLIC_DAYS * 86_400_000) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["STUDIO_PUBLIC_UNTIL"],
+          message: `must be at most ${MAX_PUBLIC_DAYS} days ahead`,
+        });
+      }
+    }
+    if (env.STUDIO_ACCESS === "password" && !env.STUDIO_BASIC_AUTH_PASSWORD) {
       ctx.addIssue({
         code: "custom",
         path: ["STUDIO_BASIC_AUTH_PASSWORD"],
-        message: "required when hosted (at least 16 characters)",
+        message: "required when hosted with STUDIO_ACCESS=password (at least 16 characters)",
       });
     }
   });
