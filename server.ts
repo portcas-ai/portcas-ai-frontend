@@ -2,7 +2,9 @@ import { getEnv } from "./shared/env.ts";
 import { createManualTestUi } from "./app.ts";
 
 const env = getEnv();
-if (env.MANUAL_TEST_UI_PORT === env.PORT) {
+const hosted = env.STUDIO_MODE === "hosted";
+// Local: PORT is the API's port, so the UI needs its own. Hosted: the platform's PORT is ours.
+if (!hosted && env.MANUAL_TEST_UI_PORT === env.PORT) {
   throw new Error("MANUAL_TEST_UI_PORT must differ from PORT");
 }
 const { outputs } = await Bun.build({
@@ -48,8 +50,8 @@ for (const alphabet of ["thai", "latin"]) {
   }
 }
 const server = Bun.serve({
-  hostname: "127.0.0.1",
-  port: env.MANUAL_TEST_UI_PORT,
+  hostname: hosted ? "0.0.0.0" : "127.0.0.1",
+  port: hosted ? env.PORT : env.MANUAL_TEST_UI_PORT,
   maxRequestBodySize:
     env.POSTER_MAX_BYTES +
     4 *
@@ -58,7 +60,9 @@ const server = Bun.serve({
     16_384,
   fetch: createManualTestUi({ env, assets }),
 });
-console.info(`Manual test UI: ${server.url}`);
+console.info(
+  hosted ? `Studio (hosted) listening on port ${server.port}` : `Manual test UI: ${server.url}`,
+);
 
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => void server.stop(true));
